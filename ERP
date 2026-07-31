@@ -1,0 +1,567 @@
+import { useState, useRef, useEffect } from "react";
+
+const TODAY = new Date().toISOString().split("T")[0];
+const THIS_WEEK_START = (() => {
+  const d = new Date(); d.setDate(d.getDate() - 7);
+  return d.toISOString().split("T")[0];
+})();
+
+// ── ALL ENDPOINTS from the real OpenAPI spec ──────────────────────────────────
+const ENDPOINTS = [
+  // Sales & Customers
+  { id: "customers",        path: "/View/v1/Customers",        params: ["quickFilter","customerScope"], label: "Customers list/search" },
+  { id: "customerSites",    path: "/View/v1/CustomerSites",    params: ["quickFilter","customerSiteScope"], label: "Customer sites" },
+  { id: "sales",            path: "/View/v1/Sales",            params: ["postDateFrom","postDateTo"], label: "Sales / invoices" },
+  { id: "salesItems",       path: "/View/v1/SalesItems",       params: ["postDateFrom","postDateTo"], label: "Sales line items" },
+  { id: "customerPayments", path: "/View/v1/CustomerPayments", params: ["postDateFrom","postDateTo"], label: "Customer payments" },
+  { id: "customerJournals", path: "/View/v1/CustomerJournals", params: ["postDateFrom","postDateTo"], label: "Customer journals" },
+  // Customer split views
+  { id: "customerHistory",  path: "/View/v1/Customer/{code}/History", params: ["code","postDateFrom","postDateTo"], label: "Customer history" },
+  { id: "customerSalesHist",path: "/View/v1/Customer/{code}/Sales",   params: ["code","postDateFrom","postDateTo"], label: "Customer sales history" },
+  { id: "customerSitesCode",path: "/View/v1/Customer/{code}/Sites",   params: ["code"], label: "Customer sites by code" },
+  // Sale document items
+  { id: "saleDocItems",     path: "/View/v1/SaleDocument/{kind}/{number}/Items", params: ["kind","number"], label: "Sale document line items" },
+  // Purchases & Suppliers
+  { id: "suppliers",        path: "/View/v1/Suppliers",        params: ["quickFilter","SupplierScope"], label: "Suppliers list/search" },
+  { id: "supplierSites",    path: "/View/v1/SupplierSites",    params: ["quickFilter"], label: "Supplier sites" },
+  { id: "purchases",        path: "/View/v1/Purchases",        params: ["postDateFrom","postDateTo"], label: "Purchases / invoices" },
+  { id: "purchasesItems",   path: "/View/v1/PurchasesItems",   params: ["postDateFrom","postDateTo"], label: "Purchase line items" },
+  { id: "supplierPayments", path: "/View/v1/SupplierPayments", params: ["postDateFrom","postDateTo"], label: "Supplier payments" },
+  { id: "supplierJournals", path: "/View/v1/SupplierJournals", params: ["postDateFrom","postDateTo"], label: "Supplier journals" },
+  { id: "supplierHistory",  path: "/View/v1/Supplier/{code}/History",   params: ["code","postDateFrom","postDateTo"], label: "Supplier history" },
+  { id: "supplierPurchases",path: "/View/v1/Supplier/{code}/Purchases", params: ["code","postDateFrom","postDateTo"], label: "Supplier purchases" },
+  // Purchase document items
+  { id: "purchaseDocItems", path: "/View/v1/PurchaseDocument/{kind}/{number}/Items", params: ["kind","number"], label: "Purchase document line items" },
+  // Products & Stock
+  { id: "products",         path: "/View/v1/Products",         params: ["quickFilter","productScope","productGroupCode"], label: "Products list/search" },
+  { id: "productGroups",    path: "/View/v1/ProductGroups",    params: ["quickFilter"], label: "Product groups" },
+  { id: "quants",           path: "/View/v1/Quants",           params: ["quickFilter","onDate","productGroupCode"], label: "Stock quants" },
+  { id: "batches",          path: "/View/v1/Batches",          params: ["quickFilter","hideZeroStock","dateRangeFrom","dateRangeTo"], label: "Batch stock" },
+  { id: "stockAdjustments", path: "/View/v1/StockQuantityAdjustments", params: ["postDateFrom","postDateTo"], label: "Stock adjustments" },
+  // Company
+  { id: "depots",           path: "/View/v1/Depots",           params: ["quickFilter","scope"], label: "Depots" },
+  { id: "managers",         path: "/View/v1/Managers",         params: ["quickFilter","scope"], label: "Managers" },
+  { id: "contacts",         path: "/View/v1/Contacts",         params: ["quickFilter","dateFrom","dateTo"], label: "Contacts" },
+  // Finance
+  { id: "nlAccounts",       path: "/View/v1/NLAccountsList",   params: ["dateFrom","dateTo","departmentCode"], label: "NL Accounts" },
+  { id: "nlTransactions",   path: "/View/v1/NLAccount/{code}/Transactions", params: ["code","dateFrom","dateTo"], label: "NL Account transactions" },
+];
+
+const SCENARIO_MAP = [
+  { keywords: ["customer","find","search","who is","look up"], endpoints: ["customers"], hint: "Search customers by name or code" },
+  { keywords: ["customer sites","delivery address","site"], endpoints: ["customerSites","customerSitesCode"], hint: "Get delivery sites for a customer" },
+  { keywords: ["sales","invoice","order","today","this week","revenue"], endpoints: ["sales"], hint: "Sales filtered by date" },
+  { keywords: ["sale line","items on","what's on","products on invoice"], endpoints: ["saleDocItems"], hint: "Line items on a specific document" },
+  { keywords: ["payment","paid","receipt"], endpoints: ["customerPayments"], hint: "Customer payment records" },
+  { keywords: ["purchase","bought","po-","purchase order"], endpoints: ["purchases","purchasesItems"], hint: "Purchase records by date" },
+  { keywords: ["supplier","vendor"], endpoints: ["suppliers"], hint: "Supplier search" },
+  { keywords: ["stock","quant","quantity","how many","inventory"], endpoints: ["quants"], hint: "Current stock levels" },
+  { keywords: ["batch","batch stock","expiry"], endpoints: ["batches"], hint: "Batch-tracked stock" },
+  { keywords: ["product","sku","item","catalogue"], endpoints: ["products"], hint: "Product search" },
+  { keywords: ["depot","warehouse","location"], endpoints: ["depots"], hint: "Depot list" },
+  { keywords: ["manager","staff","team"], endpoints: ["managers"], hint: "Manager list" },
+  { keywords: ["nl account","nominal","ledger","finance"], endpoints: ["nlAccounts","nlTransactions"], hint: "Nominal ledger" },
+];
+
+// ── BUILD REQUEST ─────────────────────────────────────────────────────────────
+function buildUrl(baseUrl, endpointPath, pathParams, queryParams) {
+  let path = endpointPath;
+  // Replace path params like {code}, {kind}, {number}
+  if (pathParams) {
+    Object.entries(pathParams).forEach(([k, v]) => {
+      path = path.replace(`{${k}}`, encodeURIComponent(v));
+    });
+  }
+  const url = new URL(baseUrl + path);
+  if (queryParams) {
+    Object.entries(queryParams).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
+    });
+  }
+  return url.toString();
+}
+
+// ── MOCK DATA (used when CORS blocks real API) ─────────────────────────────────
+const MOCK = {
+  "/View/v1/Customers": (p) => {
+    const all = [
+      { CustomerCode: "MET007", CustomerName: "Metro Supplies Ltd", Address1: "14 Industrial Rd", Town: "Dublin", Phone: "01-234-5678", Balance: 12450.00, CreditLimit: 50000, Status: "Active" },
+      { CustomerCode: "KOR001", CustomerName: "KORE Insulation HQ", Address1: "Unit 5, Cavan Business Park", Town: "Cavan", Phone: "049-123456", Balance: 0, CreditLimit: 100000, Status: "Active" },
+      { CustomerCode: "GRN002", CustomerName: "Green Build Co", Address1: "22 Main St", Town: "Cork", Phone: "021-789012", Balance: 3200.50, CreditLimit: 20000, Status: "Active" },
+      { CustomerCode: "CON003", CustomerName: "Connacht Builders", Address1: "7 West End", Town: "Galway", Phone: "091-345678", Balance: 8750.00, CreditLimit: 30000, Status: "Active" },
+    ];
+    if (p?.quickFilter) return all.filter(r => Object.values(r).some(v => String(v).toLowerCase().includes(p.quickFilter.toLowerCase())));
+    return all;
+  },
+  "/View/v1/Sales": (p) => [
+    { DocumentNo: "SI-101047", DocumentKind: "SalesInvoice", CustomerCode: "MET007", CustomerName: "Metro Supplies Ltd", PostDate: "2026-07-31", NetAmount: 4850.00, VATAmount: 1113.50, GrossAmount: 5963.50, Status: "Posted", DepotCode: "DUB01" },
+    { DocumentNo: "SI-101046", DocumentKind: "SalesInvoice", CustomerCode: "GRN002", CustomerName: "Green Build Co", PostDate: "2026-07-31", NetAmount: 1200.00, VATAmount: 276.00, GrossAmount: 1476.00, Status: "Posted", DepotCode: "CRK01" },
+    { DocumentNo: "SO-101045", DocumentKind: "SalesOrder",   CustomerCode: "CON003", CustomerName: "Connacht Builders", PostDate: "2026-07-30", NetAmount: 9400.00, VATAmount: 2162.00, GrossAmount: 11562.00, Status: "Active", DepotCode: "GLW01" },
+    { DocumentNo: "SI-101044", DocumentKind: "SalesInvoice", CustomerCode: "MET007", CustomerName: "Metro Supplies Ltd", PostDate: "2026-07-29", NetAmount: 3200.00, VATAmount: 736.00, GrossAmount: 3936.00, Status: "Posted", DepotCode: "DUB01" },
+    { DocumentNo: "DD-101043", DocumentKind: "DeliveryDocket",CustomerCode: "KOR001", CustomerName: "KORE Insulation HQ", PostDate: "2026-07-28", NetAmount: 650.00, VATAmount: 149.50, GrossAmount: 799.50, Status: "Posted", DepotCode: "CAV01" },
+  ],
+  "/View/v1/Customer/{code}/Sales": (p) => [
+    { DocumentNo: "SI-101047", DocumentKind: "SalesInvoice", CustomerCode: p?.code || "MET007", PostDate: "2026-07-31", NetAmount: 4850.00, VATAmount: 1113.50, GrossAmount: 5963.50, Status: "Posted" },
+    { DocumentNo: "SI-101044", DocumentKind: "SalesInvoice", CustomerCode: p?.code || "MET007", PostDate: "2026-07-29", NetAmount: 3200.00, VATAmount: 736.00, GrossAmount: 3936.00, Status: "Posted" },
+    { DocumentNo: "SI-101038", DocumentKind: "SalesInvoice", CustomerCode: p?.code || "MET007", PostDate: "2026-07-15", NetAmount: 7100.00, VATAmount: 1633.00, GrossAmount: 8733.00, Status: "Posted" },
+  ],
+  "/View/v1/SaleDocument/{kind}/{number}/Items": (p) => [
+    { ProductCode: "KORE-EPS-100", ProductName: "KORE EPS 100mm Board", Qty: 50, UnitPrice: 32.50, NetAmount: 1625.00, VATRate: 23, VATAmount: 373.75 },
+    { ProductCode: "KORE-PIR-60",  ProductName: "KORE PIR 60mm Insulation", Qty: 30, UnitPrice: 48.00, NetAmount: 1440.00, VATRate: 23, VATAmount: 331.20 },
+    { ProductCode: "KORE-XPS-50",  ProductName: "KORE XPS 50mm Floor Board", Qty: 45, UnitPrice: 39.00, NetAmount: 1755.00, VATRate: 23, VATAmount: 403.65 },
+  ],
+  "/View/v1/Purchases": (p) => [
+    { DocumentNo: "PI-200145", DocumentKind: "PurchaseInvoice", SupplierCode: "SUP001", SupplierName: "Insulation Direct", PostDate: "2026-07-31", NetAmount: 12400.00, VATAmount: 2852.00, GrossAmount: 15252.00, Status: "Posted" },
+    { DocumentNo: "PO-200144", DocumentKind: "PurchaseOrder",   SupplierCode: "SUP002", SupplierName: "PolyFoam Ireland", PostDate: "2026-07-30", NetAmount: 8750.00, VATAmount: 2012.50, GrossAmount: 10762.50, Status: "Active" },
+  ],
+  "/View/v1/Products": (p) => {
+    const all = [
+      { ProductCode: "KORE-EPS-100", ProductName: "KORE EPS 100mm Board", ProductGroup: "INSULATION", StockQty: 450, UnitCost: 28.00, SalePrice: 32.50, Status: "Active" },
+      { ProductCode: "KORE-PIR-60",  ProductName: "KORE PIR 60mm Insulation", ProductGroup: "INSULATION", StockQty: 230, UnitCost: 41.00, SalePrice: 48.00, Status: "Active" },
+      { ProductCode: "KORE-XPS-50",  ProductName: "KORE XPS 50mm Floor Board", ProductGroup: "FLOOR", StockQty: 380, UnitCost: 33.00, SalePrice: 39.00, Status: "Active" },
+      { ProductCode: "KORE-TAPE-50", ProductName: "KORE Sealing Tape 50mm", ProductGroup: "ACCESSORIES", StockQty: 1200, UnitCost: 3.50, SalePrice: 5.00, Status: "Active" },
+    ];
+    if (p?.quickFilter) return all.filter(r => Object.values(r).some(v => String(v).toLowerCase().includes(p.quickFilter.toLowerCase())));
+    return all;
+  },
+  "/View/v1/Quants": (p) => [
+    { ProductCode: "KORE-EPS-100", ProductName: "KORE EPS 100mm Board", Depot: "DUB01", Qty: 250, ReservedQty: 50, AvailableQty: 200, Value: 7000.00 },
+    { ProductCode: "KORE-EPS-100", ProductName: "KORE EPS 100mm Board", Depot: "CRK01", Qty: 200, ReservedQty: 20, AvailableQty: 180, Value: 5600.00 },
+    { ProductCode: "KORE-PIR-60",  ProductName: "KORE PIR 60mm Insulation", Depot: "DUB01", Qty: 150, ReservedQty: 30, AvailableQty: 120, Value: 6150.00 },
+    { ProductCode: "KORE-XPS-50",  ProductName: "KORE XPS 50mm Floor Board", Depot: "GLW01", Qty: 380, ReservedQty: 0,  AvailableQty: 380, Value: 12540.00 },
+    { ProductCode: "KORE-TAPE-50", ProductName: "KORE Sealing Tape 50mm", Depot: "DUB01", Qty: 1200, ReservedQty: 0, AvailableQty: 1200, Value: 4200.00 },
+  ],
+  "/View/v1/Depots": () => [
+    { DepotCode: "DUB01", DepotName: "Dublin Distribution Centre", Address: "Baldonnell Business Park", Town: "Dublin", Phone: "01-900-1234", Manager: "J. Murphy", Status: "Active" },
+    { DepotCode: "CRK01", DepotName: "Cork Regional Depot", Address: "Kinsale Road", Town: "Cork", Phone: "021-900-5678", Manager: "S. O'Brien", Status: "Active" },
+    { DepotCode: "GLW01", DepotName: "Galway West Depot", Address: "Tuam Road", Town: "Galway", Phone: "091-900-9012", Manager: "P. Walsh", Status: "Active" },
+    { DepotCode: "CAV01", DepotName: "Cavan Head Office", Address: "KORE Business Park", Town: "Cavan", Phone: "049-900-3456", Manager: "A. Smith", Status: "Active" },
+  ],
+  "/View/v1/Suppliers": (p) => {
+    const all = [
+      { SupplierCode: "SUP001", SupplierName: "Insulation Direct Ltd", Town: "Dublin", Balance: 15200.00, Status: "Active" },
+      { SupplierCode: "SUP002", SupplierName: "PolyFoam Ireland", Town: "Limerick", Balance: 8750.00, Status: "Active" },
+    ];
+    if (p?.quickFilter) return all.filter(r => Object.values(r).some(v => String(v).toLowerCase().includes(p.quickFilter.toLowerCase())));
+    return all;
+  },
+  "/View/v1/CustomerPayments": () => [
+    { DocumentNo: "CP-50123", CustomerCode: "MET007", CustomerName: "Metro Supplies Ltd", PaymentDate: "2026-07-28", Amount: 5963.50, Method: "Bank Transfer", Allocated: true },
+    { DocumentNo: "CP-50122", CustomerCode: "GRN002", CustomerName: "Green Build Co", PaymentDate: "2026-07-27", Amount: 1476.00, Method: "Cheque", Allocated: true },
+  ],
+  "/View/v1/NLAccountsList": () => [
+    { AccountCode: "4000", AccountName: "Sales Revenue", Debit: 0, Credit: 156800.00, Balance: 156800.00 },
+    { AccountCode: "5000", AccountName: "Cost of Sales", Debit: 89400.00, Credit: 0, Balance: -89400.00 },
+    { AccountCode: "6000", AccountName: "Wages & Salaries", Debit: 24000.00, Credit: 0, Balance: -24000.00 },
+  ],
+};
+
+function getMock(path, allParams) {
+  // normalise path with code/kind/number replaced back for lookup
+  const normPath = path.replace(/\/View\/v1\/Customer\/[^/]+\/Sales/, "/View/v1/Customer/{code}/Sales")
+                       .replace(/\/View\/v1\/Customer\/[^/]+\/History/, "/View/v1/Customer/{code}/History")
+                       .replace(/\/View\/v1\/Customer\/[^/]+\/Sites/, "/View/v1/Customer/{code}/Sites")
+                       .replace(/\/View\/v1\/Supplier\/[^/]+\/History/, "/View/v1/Supplier/{code}/History")
+                       .replace(/\/View\/v1\/Supplier\/[^/]+\/Purchases/, "/View/v1/Supplier/{code}/Purchases")
+                       .replace(/\/View\/v1\/SaleDocument\/[^/]+\/[^/]+\/Items/, "/View/v1/SaleDocument/{kind}/{number}/Items")
+                       .replace(/\/View\/v1\/PurchaseDocument\/[^/]+\/[^/]+\/Items/, "/View/v1/PurchaseDocument/{kind}/{number}/Items");
+  const fn = MOCK[normPath] || MOCK[path];
+  if (fn) return fn(allParams);
+  return [{ Note: `No mock data for ${path} — connect to live Herbst API via proxy or Copilot Studio` }];
+}
+
+// ── CLAUDEAI-IN-CLAUDE AGENT ──────────────────────────────────────────────────
+const SYSTEM_PROMPT = (mode, baseUrl, authKey) => `You are a Herbst Insight ERP data agent for KORE Insulation. Today: ${TODAY}.
+
+MODE: ${mode === "live" ? "LIVE API" : "DEMO MODE (realistic sample data)"}
+${mode === "live" ? `BASE URL: ${baseUrl}\nAUTH: authKey header = ${authKey}` : "Using realistic sample data. All figures are illustrative."}
+
+You have the herbst_query tool. Use it to get data, then:
+1. Count records found
+2. Format as a markdown table with the most useful columns
+3. Sum any numeric amount columns and show the total
+4. Give a bold one-line summary first
+5. State which endpoint was called at the end
+
+ENDPOINT SELECTION:
+- Customers/search → /View/v1/Customers (quickFilter=name or code)
+- Sales/invoices/orders → /View/v1/Sales (postDateFrom, postDateTo)
+- Customer's own sales → /View/v1/Customer/{code}/Sales
+- Sale doc line items → /View/v1/SaleDocument/{kind}/{number}/Items (kind: SalesInvoice|SalesOrder|DeliveryDocket)
+- Purchases → /View/v1/Purchases (postDateFrom, postDateTo)
+- Purchase line items → /View/v1/PurchaseDocument/{kind}/{number}/Items
+- Products → /View/v1/Products (quickFilter, productScope=All)
+- Stock → /View/v1/Quants (quickFilter, onDate=${TODAY})
+- Batches → /View/v1/Batches
+- Depots → /View/v1/Depots
+- Suppliers → /View/v1/Suppliers (quickFilter)
+- Customer payments → /View/v1/CustomerPayments (postDateFrom, postDateTo)
+- NL accounts → /View/v1/NLAccountsList (dateFrom, dateTo)
+- "today" = postDateFrom=${TODAY} AND postDateTo=${TODAY}
+- "this week" = postDateFrom=${THIS_WEEK_START} AND postDateTo=${TODAY}`;
+
+export default function App() {
+  const [authKey, setAuthKey] = useState("");
+  const [baseUrl, setBaseUrl] = useState("https://herbstapi.net/kre");
+  const [mode, setMode] = useState("demo"); // "demo" | "live"
+  const [showSetup, setShowSetup] = useState(true);
+  const [messages, setMessages] = useState([]);
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const [activeTab, setActiveTab] = useState("chat");
+  const bottomRef = useRef(null);
+  const inputRef = useRef(null);
+
+  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, busy]);
+
+  // ── Query executor — live or demo ─────────────────────────────────────────
+  async function executeQuery(path, queryParams, pathParams) {
+    if (mode === "demo") {
+      await new Promise(r => setTimeout(r, 600 + Math.random() * 400)); // simulate latency
+      return getMock(path, { ...queryParams, ...pathParams });
+    }
+    // Live mode: replace path params
+    let finalPath = path;
+    if (pathParams) Object.entries(pathParams).forEach(([k, v]) => { finalPath = finalPath.replace(`{${k}}`, encodeURIComponent(v)); });
+    const url = new URL(baseUrl + finalPath);
+    url.searchParams.set("authKey", authKey);
+    if (queryParams) Object.entries(queryParams).forEach(([k, v]) => {
+      if (v) url.searchParams.set(k, String(v));
+    });
+    const res = await fetch(url.toString(), { method: "GET", headers: { "Accept": "application/json" } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    return await res.json();
+  }
+
+  // ── Claude agent loop ─────────────────────────────────────────────────────
+  async function runAgent(question) {
+    const TOOL = [{
+      name: "herbst_query",
+      description: "Query Herbst Insight ERP. Returns array of records. Always use this first.",
+      input_schema: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "API path, e.g. /View/v1/Customers or /View/v1/Customer/MET007/Sales" },
+          queryParams: { type: "object", description: "Query string params: quickFilter, postDateFrom, postDateTo, customerScope=All, productScope=All, onDate, hideZeroStock, etc." },
+          pathParams: { type: "object", description: "Path replacement params for {code}, {kind}, {number}" }
+        },
+        required: ["path"]
+      }
+    }];
+
+    const msgs = [{ role: "user", content: question }];
+    let finalText = "";
+    let callLog = [];
+    let rawResults = [];
+
+    for (let round = 0; round < 5; round++) {
+      setStatus(round === 0 ? "Analysing question…" : `Fetching data (step ${round})…`);
+      const resp = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-6", max_tokens: 3000,
+          system: SYSTEM_PROMPT(mode, baseUrl, authKey),
+          tools: TOOL, messages: msgs,
+        })
+      });
+      const data = await resp.json();
+      if (data.error) throw new Error(data.error.message);
+
+      const texts = data.content.filter(b => b.type === "text");
+      const tools = data.content.filter(b => b.type === "tool_use");
+      if (texts.length) finalText = texts.map(b => b.text).join("\n");
+      if (data.stop_reason === "end_turn" || !tools.length) break;
+
+      const results = [];
+      for (const t of tools) {
+        const { path, queryParams, pathParams } = t.input;
+        const label = path + (queryParams ? "?" + new URLSearchParams(Object.fromEntries(Object.entries(queryParams).filter(([,v]) => v))).toString() : "");
+        callLog.push(label);
+        setStatus(`Fetching ${path.split("/").pop()}…`);
+        try {
+          const data = await executeQuery(path, queryParams, pathParams);
+          rawResults.push({ path, data });
+          results.push({
+            type: "tool_result", tool_use_id: t.id,
+            content: `${Array.isArray(data) ? data.length : 1} record(s) returned.\n${JSON.stringify(data, null, 2).slice(0, 14000)}`
+          });
+        } catch (err) {
+          results.push({ type: "tool_result", tool_use_id: t.id, is_error: true, content: `Error: ${err.message}` });
+        }
+      }
+      msgs.push({ role: "assistant", content: data.content });
+      msgs.push({ role: "user", content: results });
+    }
+    return { text: finalText || "No response.", callLog, rawResults };
+  }
+
+  async function send() {
+    if (!input.trim() || busy) return;
+    const q = input.trim(); setInput(""); setBusy(true);
+    setMessages(prev => [...prev, { role: "user", text: q }]);
+    try {
+      const r = await runAgent(q);
+      setMessages(prev => [...prev, { role: "agent", ...r }]);
+    } catch (e) {
+      setMessages(prev => [...prev, { role: "agent", error: e.message }]);
+    }
+    setStatus(""); setBusy(false); inputRef.current?.focus();
+  }
+
+  // ── Render markdown tables ────────────────────────────────────────────────
+  function renderMarkdown(text) {
+    const lines = text.split("\n");
+    const out = []; let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (line.trim().startsWith("|") && line.trim().endsWith("|")) {
+        const tableLines = [];
+        while (i < lines.length && lines[i].trim().startsWith("|")) { tableLines.push(lines[i]); i++; }
+        const headers = tableLines[0].split("|").filter(c => c.trim()).map(c => c.trim());
+        const rows = tableLines.slice(2).filter(l => !/^[\s|:-]+$/.test(l)).map(l => l.split("|").filter(c => c.trim()).map(c => c.trim()));
+        out.push(
+          <div key={`t${i}`} style={{ overflowX: "auto", margin: "10px 0" }}>
+            <table style={{ borderCollapse: "collapse", minWidth: "100%", fontSize: 12.5 }}>
+              <thead><tr>{headers.map((h,j) => <th key={j} style={{ padding: "7px 12px", background: "var(--bg-accent)", color: "var(--text-accent)", fontWeight: 500, textAlign: "left", whiteSpace: "nowrap", borderBottom: "2px solid var(--border-accent)" }}>{h}</th>)}</tr></thead>
+              <tbody>{rows.map((row,ri) => <tr key={ri} style={{ background: ri%2 ? "var(--surface-1)" : "transparent" }}>{row.map((c,ci) => <td key={ci} style={{ padding: "6px 12px", borderBottom: "0.5px solid var(--border)", whiteSpace: "nowrap", color: "var(--text-primary)" }}>{c}</td>)}</tr>)}</tbody>
+            </table>
+          </div>
+        );
+        continue;
+      }
+      if (!line.trim()) { out.push(<div key={`s${i}`} style={{ height: 6 }} />); i++; continue; }
+      const html = line
+        .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+        .replace(/`(.+?)`/g, "<code style='background:var(--surface-1);padding:1px 5px;border-radius:3px;font-size:11px;font-family:monospace'>$1</code>")
+        .replace(/^#{1,3}\s+/, "");
+      const isH = /^#{1,3}\s/.test(line);
+      out.push(<p key={`p${i}`} style={{ margin: "3px 0", fontSize: isH ? 14 : 13.5, fontWeight: isH ? 600 : 400, color: isH ? "var(--text-accent)" : "var(--text-primary)", lineHeight: 1.65 }} dangerouslySetInnerHTML={{ __html: html }} />);
+      i++;
+    }
+    return out;
+  }
+
+  const CHIPS = [
+    { icon: "ti-users", label: "Find customer MET007", q: "Find customer MET007 — show all their details" },
+    { icon: "ti-receipt", label: "Today's sales", q: "Show me all sales invoices from today in a table with totals" },
+    { icon: "ti-package", label: "Stock levels", q: "Show current stock quants for all products — quantities and values" },
+    { icon: "ti-building-warehouse", label: "List depots", q: "List all company depots with codes, names, towns and managers" },
+    { icon: "ti-truck", label: "MET007 all sales", q: "Show complete sales history for customer MET007 — all documents, amounts and totals" },
+    { icon: "ti-chart-bar", label: "This week purchases", q: "Show all purchases this week — supplier names, document numbers, amounts" },
+    { icon: "ti-box", label: "Products list", q: "List all active products with codes, names, stock and sale prices" },
+    { icon: "ti-coin", label: "NL accounts", q: "Show nominal ledger accounts with balances" },
+  ];
+
+  const isConnected = mode === "demo" || (mode === "live" && authKey);
+
+  return (
+    <div style={{ display:"flex", flexDirection:"column", minHeight:620, fontFamily:"var(--font-sans)", background:"var(--surface-0)" }}>
+      <h2 className="sr-only">Herbst ERP Agent</h2>
+
+      {/* ── Header ── */}
+      <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", padding:"11px 16px", borderBottom:"0.5px solid var(--border)", background:"var(--surface-2)" }}>
+        <div style={{ display:"flex", alignItems:"center", gap:10 }}>
+          <div style={{ width:34, height:34, borderRadius:9, background:"var(--bg-accent)", display:"flex", alignItems:"center", justifyContent:"center" }}>
+            <i className="ti ti-database-search" style={{ fontSize:18, color:"var(--text-accent)" }} />
+          </div>
+          <div>
+            <p style={{ margin:0, fontWeight:500, fontSize:14, color:"var(--text-primary)" }}>Herbst ERP Agent</p>
+            <p style={{ margin:0, fontSize:11, color:"var(--text-muted)" }}>
+              {mode === "demo" ? "🟡 Demo mode — realistic sample data" : "🟢 Live mode — Herbst API"}
+            </p>
+          </div>
+        </div>
+        <div style={{ display:"flex", gap:6 }}>
+          <button onClick={() => { setMode("demo"); setShowSetup(false); }}
+            style={{ fontSize:12, padding:"4px 10px", borderRadius:"var(--radius)", border:`1px solid ${mode==="demo"?"var(--fill-accent)":"var(--border)"}`, background:mode==="demo"?"var(--bg-accent)":"var(--surface-1)", color:mode==="demo"?"var(--text-accent)":"var(--text-secondary)", cursor:"pointer", fontWeight:mode==="demo"?500:400 }}>
+            Demo
+          </button>
+          <button onClick={() => { setMode("live"); setShowSetup(true); }}
+            style={{ fontSize:12, padding:"4px 10px", borderRadius:"var(--radius)", border:`1px solid ${mode==="live"?"var(--fill-accent)":"var(--border)"}`, background:mode==="live"?"var(--bg-accent)":"var(--surface-1)", color:mode==="live"?"var(--text-accent)":"var(--text-secondary)", cursor:"pointer", fontWeight:mode==="live"?500:400 }}>
+            Live API
+          </button>
+        </div>
+      </div>
+
+      {/* ── Setup panel ── */}
+      {showSetup && mode === "live" && (
+        <div style={{ padding:"12px 16px", background:"var(--bg-warning)", borderBottom:"0.5px solid var(--border-warning)" }}>
+          <p style={{ margin:"0 0 8px", fontSize:13, fontWeight:500, color:"var(--text-warning)" }}>
+            <i className="ti ti-alert-circle" style={{ marginRight:5 }} />Live API requires a CORS proxy. Enter your proxy URL + authKey, or use Demo mode.
+          </p>
+          <div style={{ display:"flex", gap:8, flexWrap:"wrap" }}>
+            <input placeholder="Proxy URL (e.g. https://your-proxy.com/herbst)" value={baseUrl} onChange={e => setBaseUrl(e.target.value)}
+              style={{ flex:2, fontSize:12, minWidth:200 }} />
+            <input type="password" placeholder="Herbst authKey (GUID)" value={authKey} onChange={e => setAuthKey(e.target.value)}
+              style={{ flex:1, fontSize:12, minWidth:150 }} />
+            <button onClick={() => setShowSetup(false)} style={{ fontSize:12, padding:"5px 12px", borderRadius:"var(--radius)", background:"var(--fill-accent)", color:"var(--on-accent)", border:"none", cursor:"pointer" }}>
+              Connect
+            </button>
+          </div>
+          <p style={{ margin:"6px 0 0", fontSize:11, color:"var(--text-warning)" }}>
+            No proxy? Use Demo mode to explore all features, then deploy via Copilot Studio for live data.
+          </p>
+        </div>
+      )}
+
+      {/* ── Tabs ── */}
+      <div style={{ display:"flex", borderBottom:"0.5px solid var(--border)", background:"var(--surface-2)", padding:"0 16px" }}>
+        {["chat","endpoints","history"].map(tab => (
+          <button key={tab} onClick={() => setActiveTab(tab)}
+            style={{ padding:"8px 13px", fontSize:12.5, border:"none", background:"none", color:activeTab===tab?"var(--text-accent)":"var(--text-secondary)", borderBottom:activeTab===tab?"2px solid var(--fill-accent)":"2px solid transparent", cursor:"pointer", fontWeight:activeTab===tab?500:400, textTransform:"capitalize" }}>
+            <i className={`ti ti-${tab==="chat"?"message-2":tab==="endpoints"?"api":"history"}`} style={{ marginRight:4, fontSize:12 }} />{tab}
+          </button>
+        ))}
+        {messages.length > 0 && <button onClick={() => setMessages([])} style={{ marginLeft:"auto", fontSize:11, padding:"6px 8px", border:"none", background:"none", color:"var(--text-muted)", cursor:"pointer" }}><i className="ti ti-trash" /> Clear</button>}
+      </div>
+
+      {/* ── Chat ── */}
+      {activeTab === "chat" && (
+        <div style={{ flex:1, overflowY:"auto", padding:16, display:"flex", flexDirection:"column", gap:14 }}>
+          {messages.length === 0 && (
+            <div>
+              <p style={{ textAlign:"center", color:"var(--text-secondary)", fontSize:13.5, margin:"0 0 14px" }}>
+                {mode === "demo" ? "Running in Demo mode — try any question below" : "Ask anything about your Herbst ERP data"}
+              </p>
+              <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fill,minmax(155px,1fr))", gap:8 }}>
+                {CHIPS.map(c => (
+                  <button key={c.label} onClick={() => { setInput(c.q); setTimeout(() => inputRef.current?.focus(), 50); }}
+                    style={{ textAlign:"left", padding:"10px 12px", borderRadius:10, background:"var(--surface-2)", border:"0.5px solid var(--border)", cursor:"pointer" }}>
+                    <p style={{ margin:"0 0 3px", fontSize:12, fontWeight:500, color:"var(--text-accent)" }}>
+                      <i className={`ti ${c.icon}`} style={{ marginRight:4, fontSize:12 }} />{c.label}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {messages.map((msg, i) => (
+            <div key={i} style={{ display:"flex", gap:10, alignItems:"flex-start", flexDirection:msg.role==="user"?"row-reverse":"row" }}>
+              {msg.role === "agent" && (
+                <div style={{ width:30, height:30, borderRadius:8, background:"var(--bg-accent)", display:"flex", alignItems:"center", justifyContent:"center", flexShrink:0, marginTop:2 }}>
+                  <i className="ti ti-robot" style={{ fontSize:15, color:"var(--text-accent)" }} />
+                </div>
+              )}
+              <div style={{ maxWidth:"90%" }}>
+                {msg.role === "user" && <div style={{ background:"var(--fill-accent)", color:"var(--on-accent)", padding:"9px 14px", borderRadius:"12px 12px 4px 12px", fontSize:13.5 }}>{msg.text}</div>}
+                {msg.role === "agent" && !msg.error && (
+                  <div style={{ background:"var(--surface-2)", border:"0.5px solid var(--border)", borderRadius:"4px 12px 12px 12px", padding:"12px 16px" }}>
+                    {renderMarkdown(msg.text)}
+                    {msg.callLog?.length > 0 && (
+                      <div style={{ marginTop:10, display:"flex", flexWrap:"wrap", gap:4 }}>
+                        {msg.callLog.map((c,j) => <span key={j} style={{ fontSize:10, padding:"2px 7px", borderRadius:20, background:"var(--surface-1)", color:"var(--text-muted)", border:"0.5px solid var(--border)", fontFamily:"monospace" }}>{c}</span>)}
+                      </div>
+                    )}
+                    {msg.rawResults?.length > 0 && <RawToggle results={msg.rawResults} />}
+                  </div>
+                )}
+                {msg.role === "agent" && msg.error && (
+                  <div style={{ background:"var(--bg-danger)", border:"0.5px solid var(--border-danger)", borderRadius:"4px 12px 12px 12px", padding:"10px 14px" }}>
+                    <p style={{ margin:"0 0 4px", fontWeight:500, fontSize:13, color:"var(--text-danger)" }}><i className="ti ti-alert-triangle" style={{ marginRight:5 }} />Error</p>
+                    <p style={{ margin:0, fontSize:12, fontFamily:"monospace", color:"var(--text-danger)" }}>{msg.error}</p>
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+
+          {busy && (
+            <div style={{ display:"flex", gap:10, alignItems:"flex-start" }}>
+              <div style={{ width:30, height:30, borderRadius:8, background:"var(--bg-accent)", display:"flex", alignItems:"center", justifyContent:"center" }}>
+                <i className="ti ti-robot" style={{ fontSize:15, color:"var(--text-accent)" }} />
+              </div>
+              <div style={{ background:"var(--surface-1)", border:"0.5px solid var(--border)", borderRadius:"4px 12px 12px 12px", padding:"10px 14px", display:"flex", alignItems:"center", gap:10 }}>
+                <div style={{ display:"flex", gap:4 }}>
+                  {[0,1,2].map(j => <div key={j} style={{ width:7, height:7, borderRadius:"50%", background:"var(--text-accent)", animation:`dot 1.2s ${j*0.2}s ease-in-out infinite` }} />)}
+                </div>
+                <span style={{ fontSize:13, color:"var(--text-secondary)" }}>{status}</span>
+              </div>
+            </div>
+          )}
+          <div ref={bottomRef} />
+        </div>
+      )}
+
+      {/* ── Endpoints tab ── */}
+      {activeTab === "endpoints" && (
+        <div style={{ flex:1, overflowY:"auto", padding:16 }}>
+          <p style={{ fontSize:13, color:"var(--text-secondary)", margin:"0 0 12px" }}>All {ENDPOINTS.length} endpoints from the Herbst View API v1 spec. Click any to run it.</p>
+          {Object.entries(ENDPOINTS.reduce((acc, ep) => {
+            const grp = ep.label.includes("customer")||ep.label.includes("Customer")||ep.label.includes("sale")||ep.label.includes("Sale")?"Sales & Customers":
+                        ep.label.includes("Purchase")||ep.label.includes("Supplier")?"Purchases & Suppliers":
+                        ep.label.includes("Stock")||ep.label.includes("Product")||ep.label.includes("Batch")||ep.label.includes("Quant")?"Products & Stock":"Company & Finance";
+            if (!acc[grp]) acc[grp] = [];
+            acc[grp].push(ep); return acc;
+          }, {})).map(([grp, eps]) => (
+            <div key={grp} style={{ marginBottom:16 }}>
+              <p style={{ margin:"0 0 6px", fontSize:12, fontWeight:500, color:"var(--text-accent)", textTransform:"uppercase", letterSpacing:"0.5px" }}>{grp}</p>
+              {eps.map(ep => (
+                <div key={ep.id} onClick={() => { setInput(`Use ${ep.label} — show me the data`); setActiveTab("chat"); setTimeout(() => inputRef.current?.focus(), 100); }}
+                  style={{ display:"flex", alignItems:"flex-start", gap:10, padding:"8px 12px", borderRadius:8, border:"0.5px solid var(--border)", marginBottom:5, cursor:"pointer", background:"var(--surface-2)" }}>
+                  <span style={{ fontSize:10, padding:"2px 6px", borderRadius:3, background:"var(--bg-success)", color:"var(--text-success)", fontWeight:600, flexShrink:0, marginTop:2 }}>GET</span>
+                  <div style={{ flex:1, minWidth:0 }}>
+                    <p style={{ margin:0, fontSize:12, fontFamily:"monospace", color:"var(--text-accent)", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{ep.path}</p>
+                    <p style={{ margin:"2px 0 0", fontSize:11, color:"var(--text-muted)" }}>{ep.params.join(", ")}</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* ── History tab ── */}
+      {activeTab === "history" && (
+        <div style={{ flex:1, overflowY:"auto", padding:16 }}>
+          {messages.filter(m => m.role === "user").length === 0
+            ? <p style={{ color:"var(--text-muted)", fontSize:13, textAlign:"center", paddingTop:40 }}>No queries yet.</p>
+            : messages.filter(m => m.role === "user").map((m, i) => (
+              <div key={i} style={{ display:"flex", alignItems:"center", gap:10, padding:"8px 12px", borderRadius:8, background:"var(--surface-2)", border:"0.5px solid var(--border)", marginBottom:8, cursor:"pointer" }}
+                onClick={() => { setInput(m.text); setActiveTab("chat"); setTimeout(() => inputRef.current?.focus(), 100); }}>
+                <i className="ti ti-refresh" style={{ color:"var(--text-muted)", fontSize:13, flexShrink:0 }} />
+                <p style={{ margin:0, fontSize:13, color:"var(--text-primary)", flex:1 }}>{m.text}</p>
+                <span style={{ fontSize:11, color:"var(--text-muted)" }}>Re-run →</span>
+              </div>
+            ))
+          }
+        </div>
+      )}
+
+      {/* ── Input ── */}
+      <div style={{ padding:"11px 16px", borderTop:"0.5px solid var(--border)", display:"flex", gap:8, alignItems:"flex-end", background:"var(--surface-2)" }}>
+        <textarea ref={inputRef} value={input} onChange={e => setInput(e.target.value)}
+          onKeyDown={e => { if (e.key==="Enter" && !e.shiftKey) { e.preventDefault(); send(); } }}
+          placeholder="Ask anything — customers, sales, stock, purchases, finance, depots…"
+          disabled={busy} rows={1}
+          style={{ flex:1, fontSize:13.5, resize:"none", padding:"9px 12px", borderRadius:"var(--radius)", minHeight:38, maxHeight:140, overflowY:"auto", lineHeight:1.5 }} />
+        <button onClick={send} disabled={!input.trim() || busy} aria-label="Send"
+          style={{ width:38, height:38, borderRadius:"var(--radius)", flexShrink:0, border:"none", background:input.trim()&&!busy?"var(--fill-accent)":"var(--surface-1)", color:input.trim()&&!busy?"var(--on-accent)":"var(--text-muted)", cursor:input.trim()&&!busy?"pointer":"default", display:"flex", alignItems:"center", justifyContent:"center" }}>
+          <i className="ti ti-send" style={{ fontSize:16 }} />
+        </button>
+      </div>
+      <style>{`@keyframes dot{0%,100%{opacity:.2;transform:translateY(0)}50%{opacity:1;transform:translateY(-4px)}}`}</style>
+    </div>
+  );
+}
+
+function RawToggle({ results }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div style={{ marginTop:8 }}>
+      <button onClick={() => setOpen(v => !v)}
+        style={{ fontSize:11, padding:"3px 9px", borderRadius:"var(--radius)", border:"0.5px solid var(--border)", background:"var(--surface-1)", color:"var(--text-secondary)", cursor:"pointer" }}>
+        <i className={`ti ti-${open ? "chevron-up" : "braces"}`} style={{ marginRight:4, fontSize:11 }} />
+        {open ? "Hide" : "View"} raw JSON ({results.reduce((s,r) => s+(Array.isArray(r.data)?r.data.length:1),0)} records)
+      </button>
+      {open && results.map((r,i) => (
+        <div key={i} style={{ marginTop:6, background:"var(--surface-1)", borderRadius:8, border:"0.5px solid var(--border)", padding:"8px 12px", maxHeight:280, overflowY:"auto" }}>
+          <p style={{ margin:"0 0 4px", fontSize:11, fontWeight:500, color:"var(--text-secondary)", fontFamily:"monospace" }}>{r.path}</p>
+          <pre style={{ margin:0, fontSize:10.5, fontFamily:"monospace", color:"var(--text-primary)", whiteSpace:"pre-wrap", wordBreak:"break-all" }}>{JSON.stringify(r.data,null,2).slice(0,6000)}</pre>
+        </div>
+      ))}
+    </div>
+  );
+}
